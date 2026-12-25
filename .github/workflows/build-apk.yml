@@ -1,0 +1,392 @@
+# =============================================================================
+# 工作流名称：Build APK
+# 作用：为 liquid_glass_widgets 的示例应用（example/）构建 Android APK 安装包
+# 设计说明：
+#   1. 仓库中 example/ 目录未提交 android/ 平台目录，因此构建前用 `flutter create`
+#      在 CI 中现场生成 Android 工程；若以后把 android/ 提交进仓库，该步骤会自动跳过
+#   2. 构建产物通过 actions/upload-artifact 上传，可在 Actions 运行页面下载
+#   3. 推送 v* 标签时，会自动把 APK 附加到对应的 GitHub Release
+# =============================================================================
+
+# 工作流在 GitHub Actions 页面中显示的名称
+name: Build APK
+
+# 定义触发该工作流的事件
+on:
+  # 推送到 main 分支或推送 v* 标签时触发
+  push:
+    branches: [main]                       # 监听 main 分支的推送
+    tags: ['v*']                           # 监听形如 v1.0.0 的版本标签推送
+    paths:                                 # 只有以下路径发生变化时才触发，避免无意义的构建
+      - 'lib/**'                           # 包源码变更
+      - 'shaders/**'                       # 着色器变更（会打进 APK）
+      - 'pubspec.yaml'                     # 包配置/版本变更
+      - 'example/lib/**'                   # 示例应用源码变更
+      - 'example/assets/**'                # 示例应用资源变更
+      - 'example/pubspec.yaml'             # 示例应用配置变更
+      - '.github/workflows/build-apk.yml'  # 本工作流自身变更
+  # 针对 main 分支的 PR 也构建一次，方便评审时直接下载 APK 真机验证
+  pull_request:
+    branches: [main]                       # 目标分支为 main 的 PR
+    paths:                                 # 同样只在相关路径变更时触发
+      - 'lib/**'                           # 包源码变更
+      - 'shaders/**'                       # 着色器变更
+      - 'pubspec.yaml'                     # 包配置变更
+      - 'example/lib/**'                   # 示例应用源码变更
+      - 'example/assets/**'                # 示例应用资源变更
+      - 'example/pubspec.yaml'             # 示例应用配置变更
+      - '.github/workflows/build-apk.yml'  # 本工作流自身变更
+  # 支持在 Actions 页面手动点击 "Run workflow" 触发
+  workflow_dispatch:
+    inputs:
+      build_type:                          # 手动构建时可选择的构建类型
+        description: '构建类型（release 可直接安装测试，debug 用于调试）'
+        type: choice                       # 单选下拉框类型
+        options:                           # 可选项列表
+          - release                        # 发布模式（体积更小、性能更好）
+          - debug                          # 调试模式（保留调试信息）
+        default: release                   # 默认使用 release
+      split_per_abi:                       # 手动构建时是否按 CPU 架构拆分 APK
+        description: '是否按 CPU 架构（ABI）拆分 APK 以减小体积'
+        type: boolean                      # 布尔开关类型
+        default: false                     # 默认不拆分（产出通用 APK，兼容所有设备）
+
+# 并发控制：同一分支/标签上新的运行会取消旧的运行，节省 CI 时间
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}   # 分组键 = 工作流名 + 引用（分支/标签）
+  cancel-in-progress: true                          # 运行中时取消同分组的旧任务
+
+# 最小权限原则：默认只给读取仓库内容的权限
+permissions:
+  contents: read
+
+# 全局环境变量：供各步骤复用
+env:
+  FLUTTER_CHANNEL: stable                  # Flutter 渠道（示例要求 Flutter >= 3.41.0）
+  EXAMPLE_DIR: example                     # 示例应用所在的相对目录
+  JAVA_VERSION: '21'                       # 构建使用的 JDK 版本（AGP 8/9 与 Gradle 均兼容）
+
+# 定义任务列表
+jobs:
+  # ---------------------------------------------------------------------------
+  # 任务 1：在 Ubuntu 上构建 APK
+  # ---------------------------------------------------------------------------
+  build-apk:
+    # 任务在界面中显示的名称（build_type 为空时回退为 release）
+    name: Build APK (${{ inputs.build_type || 'release' }})
+    runs-on: ubuntu-latest                 # 使用 GitHub 托管的 Ubuntu 运行器（预装 Android SDK）
+    timeout-minutes: 45                    # 任务最长运行 45 分钟，超时自动终止
+
+    steps:
+      # 步骤 1：检出仓库代码
+      - name: Checkout repository
+        uses: actions/checkout@v7          # 使用与仓库现有 ci.yml 一致的 v7 版本
+
+      # 步骤 2：安装 JDK（Gradle/AGP 编译 Android 工程必需）
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4        # 官方 Java 环境动作
+        with:
+          distribution: temurin            # 使用 Eclipse Temurin 发行版
+          java-version: ${{ env.JAVA_VERSION }}  # 具体版本号取自全局环境变量
+
+      # 步骤 3：安装 Flutter SDK 并开启缓存（版本解析自 stable 渠道）
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2   # 与仓库现有 ci.yml 保持一致
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}  # 使用 stable 渠道
+          cache: true                      # 缓存 Flutter SDK，加速后续构建
+
+      # 步骤 4：自动接受 Android SDK 许可协议（首次构建必须，否则 Gradle 会报错）
+      - name: Accept Android SDK licenses
+        run: |
+          # 用 yes 持续输入 y 自动同意全部许可协议
+          # 若许可此前已接受，命令返回非零也不应中断构建，因此追加 || true
+          yes | flutter doctor --android-licenses || true
+
+      # 步骤 5：输出 flutter doctor 诊断信息（仅用于排查问题，失败不阻断构建）
+      - name: Flutter doctor (diagnostics)
+        continue-on-error: true            # 诊断步骤即使返回非零也继续执行
+        run: flutter doctor -v             # 打印详细环境信息
+
+      # 步骤 6：生成 Android 平台工程文件（仓库中未提交 example/android）
+      - name: Generate Android platform files
+        working-directory: example         # 在 example/ 目录下执行
+        run: |
+          # 判断 android 目录是否已经存在
+          if [ ! -d android ]; then
+            # 不存在：用 flutter create 只生成 android 平台工程
+            # --platforms=android 仅生成 Android 平台
+            # --org com.sdegenaar 指定包名前缀（生成 applicationId 为 com.sdegenaar.liquid_glass_widgets_example）
+            # --project-name 与 example/pubspec.yaml 中的 name 保持一致
+            # 末尾的 "." 表示在当前目录（example/）生成
+            flutter create --platforms=android --org com.sdegenaar --project-name liquid_glass_widgets_example .
+          else
+            # 已存在：说明未来可能已提交 android/ 目录，直接跳过即可
+            echo "example/android already exists, skipping flutter create"
+          fi
+
+      # 步骤 7：安装示例应用依赖（会同时解析对根目录包 ../ 的路径依赖）
+      - name: Install dependencies
+        working-directory: example         # 在 example/ 目录下执行
+        run: flutter pub get               # 拉取所有 Dart 依赖
+
+      # 步骤 8：缓存 Gradle 依赖与包装器，显著缩短重复构建时间
+      - name: Cache Gradle
+        uses: actions/cache@v4             # 官方通用缓存动作
+        with:
+          path: |                          # 需要缓存的目录列表
+            ~/.gradle/caches               # Gradle 依赖缓存
+            ~/.gradle/wrapper              # Gradle Wrapper 分发包缓存
+          # 缓存键：系统 + example/pubspec.yaml 的哈希（依赖变化时自动失效）
+          key: gradle-${{ runner.os }}-${{ hashFiles('example/pubspec.yaml') }}
+          restore-keys: |                  # 未命中时按前缀回退的旧缓存
+            gradle-${{ runner.os }}-
+
+      # 步骤 9：执行 APK 构建
+      - name: Build APK
+        working-directory: example         # 在 example/ 目录下执行
+        env:
+          # 构建类型：手动触发时取输入值，其余事件默认为 release
+          BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+          # 是否拆分 ABI：手动触发时取输入值，其余事件默认为 false
+          SPLIT_PER_ABI: ${{ inputs.split_per_abi || 'false' }}
+        run: |
+          # 只有 release 且开启拆分时，才追加 --split-per-abi 生成分架构 APK
+          if [ "$BUILD_TYPE" = "release" ] && [ "$SPLIT_PER_ABI" = "true" ]; then
+            flutter build apk --release --split-per-abi
+          else
+            # 其余情况按所选构建类型构建通用 APK（所有 ABI 打包在一起）
+            flutter build apk --"$BUILD_TYPE"
+          fi
+
+      # 步骤 10：整理产物，重命名为带版本号与提交短哈希的文件名
+      - name: Collect APK artifacts
+        run: |
+          # 创建统一存放产物的目录
+          mkdir -p dist
+          # 从 example/pubspec.yaml 中提取版本号（形如 1.0.0+1）
+          VERSION=$(grep -E '^version:' example/pubspec.yaml | awk '{print $2}')
+          # 截取当前提交哈希的前 7 位作为短哈希
+          SHORT_SHA="${GITHUB_SHA::7}"
+          # 遍历 Flutter 的 APK 输出目录下的所有 apk 文件
+          for apk in example/build/app/outputs/flutter-apk/*.apk; do
+            # 取出原始文件名（如 app-release.apk / app-arm64-v8a-release.apk）
+            BASE=$(basename "$apk")
+            # 复制并重命名为带版本号与短哈希的文件名
+            cp "$apk" "dist/liquid-glass-widgets-${VERSION}-${SHORT_SHA}-${BASE}"
+          done
+# =============================================================================
+# 工作流名称：Build APK
+# 作用：为 liquid_glass_widgets 的示例应用（example/）构建 Android APK 安装包
+# 设计说明：
+#   1. 仓库中 example/ 目录未提交 android/ 平台目录，因此构建前用 `flutter create`
+#      在 CI 中现场生成 Android 工程；若以后把 android/ 提交进仓库，该步骤会自动跳过
+#   2. 构建产物通过 actions/upload-artifact 上传，可在 Actions 运行页面下载
+#   3. 推送 v* 标签时，会自动把 APK 附加到对应的 GitHub Release
+# =============================================================================
+
+# 工作流在 GitHub Actions 页面中显示的名称
+name: Build APK
+
+# 定义触发该工作流的事件
+on:
+  # 推送到 main 分支或推送 v* 标签时触发
+  push:
+    branches: [main]                       # 监听 main 分支的推送
+    tags: ['v*']                           # 监听形如 v1.0.0 的版本标签推送
+    paths:                                 # 只有以下路径发生变化时才触发，避免无意义的构建
+      - 'lib/**'                           # 包源码变更
+      - 'shaders/**'                       # 着色器变更（会打进 APK）
+      - 'pubspec.yaml'                     # 包配置/版本变更
+      - 'example/lib/**'                   # 示例应用源码变更
+      - 'example/assets/**'                # 示例应用资源变更
+      - 'example/pubspec.yaml'             # 示例应用配置变更
+      - '.github/workflows/build-apk.yml'  # 本工作流自身变更
+  # 针对 main 分支的 PR 也构建一次，方便评审时直接下载 APK 真机验证
+  pull_request:
+    branches: [main]                       # 目标分支为 main 的 PR
+    paths:                                 # 同样只在相关路径变更时触发
+      - 'lib/**'                           # 包源码变更
+      - 'shaders/**'                       # 着色器变更
+      - 'pubspec.yaml'                     # 包配置变更
+      - 'example/lib/**'                   # 示例应用源码变更
+      - 'example/assets/**'                # 示例应用资源变更
+      - 'example/pubspec.yaml'             # 示例应用配置变更
+      - '.github/workflows/build-apk.yml'  # 本工作流自身变更
+  # 支持在 Actions 页面手动点击 "Run workflow" 触发
+  workflow_dispatch:
+    inputs:
+      build_type:                          # 手动构建时可选择的构建类型
+        description: '构建类型（release 可直接安装测试，debug 用于调试）'
+        type: choice                       # 单选下拉框类型
+        options:                           # 可选项列表
+          - release                        # 发布模式（体积更小、性能更好）
+          - debug                          # 调试模式（保留调试信息）
+        default: release                   # 默认使用 release
+      split_per_abi:                       # 手动构建时是否按 CPU 架构拆分 APK
+        description: '是否按 CPU 架构（ABI）拆分 APK 以减小体积'
+        type: boolean                      # 布尔开关类型
+        default: false                     # 默认不拆分（产出通用 APK，兼容所有设备）
+
+# 并发控制：同一分支/标签上新的运行会取消旧的运行，节省 CI 时间
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}   # 分组键 = 工作流名 + 引用（分支/标签）
+  cancel-in-progress: true                          # 运行中时取消同分组的旧任务
+
+# 最小权限原则：默认只给读取仓库内容的权限
+permissions:
+  contents: read
+
+# 全局环境变量：供各步骤复用
+env:
+  FLUTTER_CHANNEL: stable                  # Flutter 渠道（示例要求 Flutter >= 3.41.0）
+  EXAMPLE_DIR: example                     # 示例应用所在的相对目录
+  JAVA_VERSION: '21'                       # 构建使用的 JDK 版本（AGP 8/9 与 Gradle 均兼容）
+
+# 定义任务列表
+jobs:
+  # ---------------------------------------------------------------------------
+  # 任务 1：在 Ubuntu 上构建 APK
+  # ---------------------------------------------------------------------------
+  build-apk:
+    # 任务在界面中显示的名称（build_type 为空时回退为 release）
+    name: Build APK (${{ inputs.build_type || 'release' }})
+    runs-on: ubuntu-latest                 # 使用 GitHub 托管的 Ubuntu 运行器（预装 Android SDK）
+    timeout-minutes: 45                    # 任务最长运行 45 分钟，超时自动终止
+
+    steps:
+      # 步骤 1：检出仓库代码
+      - name: Checkout repository
+        uses: actions/checkout@v7          # 使用与仓库现有 ci.yml 一致的 v7 版本
+
+      # 步骤 2：安装 JDK（Gradle/AGP 编译 Android 工程必需）
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4        # 官方 Java 环境动作
+        with:
+          distribution: temurin            # 使用 Eclipse Temurin 发行版
+          java-version: ${{ env.JAVA_VERSION }}  # 具体版本号取自全局环境变量
+
+      # 步骤 3：安装 Flutter SDK 并开启缓存（版本解析自 stable 渠道）
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2   # 与仓库现有 ci.yml 保持一致
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}  # 使用 stable 渠道
+          cache: true                      # 缓存 Flutter SDK，加速后续构建
+
+      # 步骤 4：自动接受 Android SDK 许可协议（首次构建必须，否则 Gradle 会报错）
+      - name: Accept Android SDK licenses
+        run: |
+          # 用 yes 持续输入 y 自动同意全部许可协议
+          # 若许可此前已接受，命令返回非零也不应中断构建，因此追加 || true
+          yes | flutter doctor --android-licenses || true
+
+      # 步骤 5：输出 flutter doctor 诊断信息（仅用于排查问题，失败不阻断构建）
+      - name: Flutter doctor (diagnostics)
+        continue-on-error: true            # 诊断步骤即使返回非零也继续执行
+        run: flutter doctor -v             # 打印详细环境信息
+
+      # 步骤 6：生成 Android 平台工程文件（仓库中未提交 example/android）
+      - name: Generate Android platform files
+        working-directory: example         # 在 example/ 目录下执行
+        run: |
+          # 判断 android 目录是否已经存在
+          if [ ! -d android ]; then
+            # 不存在：用 flutter create 只生成 android 平台工程
+            # --platforms=android 仅生成 Android 平台
+            # --org com.sdegenaar 指定包名前缀（生成 applicationId 为 com.sdegenaar.liquid_glass_widgets_example）
+            # --project-name 与 example/pubspec.yaml 中的 name 保持一致
+            # 末尾的 "." 表示在当前目录（example/）生成
+            flutter create --platforms=android --org com.sdegenaar --project-name liquid_glass_widgets_example .
+          else
+            # 已存在：说明未来可能已提交 android/ 目录，直接跳过即可
+            echo "example/android already exists, skipping flutter create"
+          fi
+
+      # 步骤 7：安装示例应用依赖（会同时解析对根目录包 ../ 的路径依赖）
+      - name: Install dependencies
+        working-directory: example         # 在 example/ 目录下执行
+        run: flutter pub get               # 拉取所有 Dart 依赖
+
+      # 步骤 8：缓存 Gradle 依赖与包装器，显著缩短重复构建时间
+      - name: Cache Gradle
+        uses: actions/cache@v4             # 官方通用缓存动作
+        with:
+          path: |                          # 需要缓存的目录列表
+            ~/.gradle/caches               # Gradle 依赖缓存
+            ~/.gradle/wrapper              # Gradle Wrapper 分发包缓存
+          # 缓存键：系统 + example/pubspec.yaml 的哈希（依赖变化时自动失效）
+          key: gradle-${{ runner.os }}-${{ hashFiles('example/pubspec.yaml') }}
+          restore-keys: |                  # 未命中时按前缀回退的旧缓存
+            gradle-${{ runner.os }}-
+
+      # 步骤 9：执行 APK 构建
+      - name: Build APK
+        working-directory: example         # 在 example/ 目录下执行
+        env:
+          # 构建类型：手动触发时取输入值，其余事件默认为 release
+          BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+          # 是否拆分 ABI：手动触发时取输入值，其余事件默认为 false
+          SPLIT_PER_ABI: ${{ inputs.split_per_abi || 'false' }}
+        run: |
+          # 只有 release 且开启拆分时，才追加 --split-per-abi 生成分架构 APK
+          if [ "$BUILD_TYPE" = "release" ] && [ "$SPLIT_PER_ABI" = "true" ]; then
+            flutter build apk --release --split-per-abi
+          else
+            # 其余情况按所选构建类型构建通用 APK（所有 ABI 打包在一起）
+            flutter build apk --"$BUILD_TYPE"
+          fi
+
+      # 步骤 10：整理产物，重命名为带版本号与提交短哈希的文件名
+      - name: Collect APK artifacts
+        run: |
+          # 创建统一存放产物的目录
+          mkdir -p dist
+          # 从 example/pubspec.yaml 中提取版本号（形如 1.0.0+1）
+          VERSION=$(grep -E '^version:' example/pubspec.yaml | awk '{print $2}')
+          # 截取当前提交哈希的前 7 位作为短哈希
+          SHORT_SHA="${GITHUB_SHA::7}"
+          # 遍历 Flutter 的 APK 输出目录下的所有 apk 文件
+          for apk in example/build/app/outputs/flutter-apk/*.apk; do
+            # 取出原始文件名（如 app-release.apk / app-arm64-v8a-release.apk）
+            BASE=$(basename "$apk")
+            # 复制并重命名为带版本号与短哈希的文件名
+            cp "$apk" "dist/liquid-glass-widgets-${VERSION}-${SHORT_SHA}-${BASE}"
+          done
+          # 打印产物列表及大小，便于在日志中核对
+          ls -lh dist
+
+      # 步骤 11：上传 APK 为 Actions 产物，可在运行页面下载
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4   # 官方产物上传动作
+        with:
+          name: liquid-glass-widgets-apk-${{ github.sha }}  # 产物名称（带完整提交哈希）
+          path: dist/*.apk                 # 上传 dist 目录下所有 APK
+          retention-days: 14               # 产物保留 14 天
+          if-no-files-found: error         # 若没有找到 APK 则直接报错
+
+  # ---------------------------------------------------------------------------
+  # 任务 2：推送 v* 标签时，把 APK 附加到对应的 GitHub Release
+  # ---------------------------------------------------------------------------
+  release:
+    # 仅当引用是 refs/tags/v* 标签时才执行
+    if: startsWith(github.ref, 'refs/tags/v')
+    name: Attach APK to GitHub Release
+    needs: build-apk                       # 依赖 build-apk 任务成功完成
+    runs-on: ubuntu-latest                 # 使用 Ubuntu 运行器
+    permissions:
+      contents: write                      # 创建/更新 Release 需要写权限
+    steps:
+      # 步骤 1：下载上游任务上传的 APK 产物
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4 # 官方产物下载动作
+        with:
+          name: liquid-glass-widgets-apk-${{ github.sha }}  # 与上传时的名称一一对应
+          path: dist                       # 下载到 dist 目录
+
+      # 步骤 2：创建或更新 Release 并上传 APK
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2  # 社区主流 Release 动作
+        with:
+          files: dist/*.apk                # 附加到 Release 的文件
+          generate_release_notes: true     # 自动生成 Release 说明
+          fail_on_unmatched_files: true    # 若文件未匹配则报错，避免静默发空 Release
